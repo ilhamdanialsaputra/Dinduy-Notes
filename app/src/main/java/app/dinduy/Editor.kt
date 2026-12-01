@@ -751,7 +751,17 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
             setBlock(i, b.copy(ty = "p"))
             focusAt(b.id, 0)
         } else {
-            if (i == 0) return
+            if (i == 0) {
+                // blok pertama yang kosong = baris kosong di antara judul dan isi (hasil Enter / penghapusan): Backspace membuangnya,
+                // supaya isi catatan tepat di bawah judul. Tidak dibuang bila itu satu-satunya blok atau blok berikutnya bukan teks.
+                val nx = blocks.getOrNull(1)
+                if (b.ty != "p" || b.r.t.isNotEmpty() || nx == null || !nx.isText) return
+                blocks = blocks.filterIndexed { j, _ -> j != 0 }
+                tf.remove(b.id)
+                focusAt(nx.id, 0)
+                afterStructural()
+                return
+            }
             val pv = blocks[i - 1]
             when {
                 pv.ty == "img" -> selectImg(pv.id, 0)   // jangan hapus gambar diam-diam: pilih dulu

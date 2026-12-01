@@ -62,6 +62,8 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.Constraints
 import kotlin.math.roundToInt
 import androidx.compose.foundation.layout.padding
@@ -241,6 +243,31 @@ private fun AddImgIcon(c: Color) {
     }
 }
 
+/** Melaporkan posisi x modifier ini di layar (px). */
+private fun Modifier.androidx_onPos(set: (Int) -> Unit): Modifier =
+    this.onGloballyPositioned { set(it.positionInRoot().x.toInt()) }
+
+/**
+ * Kapsul sorot yang menandai WILAYAH sebuah tombol: tombol pemicu + isi yang melebar ke sampingnya. Warnanya mengalir masuk / keluar dan lebarnya
+ * mengikuti isi yang melebar (pegas), jadi kapsulnya berubah bentuk bersama isinya (morph), bukan muncul tiba-tiba.
+ */
+@Composable
+private fun RegionCap(active: Boolean, modifier: Modifier = Modifier, content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit) {
+    val pal = LocalPal.current
+    val bg by animateColorAsState(if (active) pal.p.copy(alpha = .24f) else pal.p.copy(alpha = 0f), M3E.effects(), label = "regcap")
+    Row(modifier.clip(RoundedCornerShape(50)).background(bg), verticalAlignment = Alignment.CenterVertically, content = content)
+}
+
+/** Isi yang MELEBAR ke samping dari tombol pemicunya (pegas yang sama dengan tombol foto). */
+@Composable
+private fun SideOpen(open: Boolean, content: @Composable () -> Unit) {
+    AnimatedVisibility(
+        visible = open,
+        enter = expandHorizontally(spring<IntSize>(dampingRatio = .72f, stiffness = 420f), expandFrom = Alignment.Start),
+        exit = shrinkHorizontally(spring<IntSize>(1f, 560f), shrinkTowards = Alignment.Start)
+    ) { content() }
+}
+
 /** Tombol dengan segitiga kecil di sudut: tanda bahwa ia mengembangkan sub-bilah. Segitiganya membesar saat sub-bilah terbuka. */
 @Composable
 private fun DropBtn(on: Boolean, open: Boolean, enabled: Boolean, i: Int = -1, onClick: () -> Unit, icon: @Composable (Color) -> Unit) {
@@ -263,11 +290,11 @@ private fun DropBtn(on: Boolean, open: Boolean, enabled: Boolean, i: Int = -1, o
  * Tombol foto di toolbar utama: diketuk = berubah bentuk (morph) jadi tiga tombol: kamera, galeri, tutup. Memilih salah satu menutupnya lagi.
  */
 @Composable
-private fun PhotoBtn(open: Boolean, enabled: Boolean, onToggle: () -> Unit, onCamera: () -> Unit, onGallery: () -> Unit) {
+private fun PhotoBtn(open: Boolean, enabled: Boolean, onToggle: () -> Unit, onCamera: () -> Unit, onGallery: () -> Unit, modifier: Modifier = Modifier) {
     // Satu tombol foto yang TETAP di tempatnya (jadi tombol galeri di tengah); kamera dan tutup MELEBAR keluar dari kiri dan kanannya,
     // wadah grup ikut melebar dengan pegas. Tanpa flip, tanpa fade: yang berubah hanya lebar.
     val grow = spring<IntSize>(dampingRatio = .72f, stiffness = 420f)
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    RegionCap(open, modifier) {
         AnimatedVisibility(
             visible = open,
             enter = expandHorizontally(grow, expandFrom = Alignment.End),
@@ -393,6 +420,18 @@ fun ToolDock(ed: Ed, vm: AppVM, act: Actions, showBar: Boolean) {
     val alOk = !cell && ty != "code" && ty != "q" && ty != "hr" && ty != "tbl" && ty != "img"
     val listOk = !convOff
     var photoOpen by remember { mutableStateOf(false) }
+    // baris tombol bergulir: wilayah yang baru melebar (foto / poin / rata) digulirkan ke tepi kiri supaya isinya terlihat semua
+    val rowScroll = rememberScrollState()
+    val rowX = remember { intArrayOf(0) }
+    val capX = remember { IntArray(3) }          // 0 foto, 1 poin, 2 rata (posisi x di layar)
+    val dpx = androidx.compose.ui.platform.LocalDensity.current.density
+    LaunchedEffect(ed.sub, photoOpen) {
+        val n = if (photoOpen) 0 else if (ed.sub == 2) 1 else if (ed.sub == 1) 2 else -1
+        if (n >= 0) {
+            delay(260L)
+            rowScroll.animateScrollTo((rowScroll.value + capX[n] - rowX[0] - (8f * dpx).toInt()).coerceAtLeast(0))
+        }
+    }
     LaunchedEffect(photoOpen) { if (photoOpen) { delay(5000); photoOpen = false } }
     LaunchedEffect(cell, selMode) { if (cell || selMode) photoOpen = false }
     // sub-bilah yang tidak berlaku untuk blok yang sedang fokus menutup sendiri
@@ -502,45 +541,7 @@ fun ToolDock(ed: Ed, vm: AppVM, act: Actions, showBar: Boolean) {
                 K_INK -> InkDockContent(ed, vm)
                 K_TITLE -> TitleBarContent(ed, vm)
                 else -> Column(Modifier.width(DockW)) {
-                    // sub-bilah (poin / perataan): tumbuh ke atas DI DALAM wadah yang sama, jadi wadahnya yang membesar.
-                    // Pegas tanpa pantulan + gulir kursor mengikuti tinggi dock per frame (Ed.barNow) = layar tidak kedut.
-                    // Pilihan TIDAK menutup sub-bilah: hasilnya langsung terlihat dan tombol turunannya (mis. inden setelah jadi poin) bisa dipakai.
-                    AnimatedVisibility(
-                        visible = ed.sub != 0,
-                        enter = expandVertically(spring(1f, 520f)),
-                        exit = shrinkVertically(spring(1f, 620f))
-                    ) {
-                        Box(Modifier.fillMaxWidth().padding(top = 8.dp), Alignment.Center) {
-                            MorphSwap(subShown, dirOf = { a, b -> if (b > a) 1 else -1 }, label = "sub") { sub ->
-                                if (sub == 1) {
-                                    val cur = blk?.ta ?: ""
-                                    XGroup {
-                                        listOf("" to "aL", "c" to "aC", "r" to "aR", "j" to "aJ").forEachIndexed { n, (a, ic) ->
-                                            XBtn(i = n, on = cur == a, enabled = alOk, onClick = { ed.setAlign(a) }) {
-                                                if (ic == "aJ") JustifyIcon(it) else Ic(ic, it)
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    Row(
-                                        Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        XGroup {
-                                            XBtn(i = 0, on = isLi && blk?.lt == "b", enabled = listOk, onClick = { ed.setList("b") }) { Ic("ul", it) }
-                                            XBtn(i = 1, on = isLi && blk?.lt == "o", enabled = listOk, onClick = { ed.setList("o") }) { Ic("ol", it) }
-                                            XBtn(i = 2, on = isLi && blk?.lt == "a", enabled = listOk, onClick = { ed.setList("a") }) { LetterListIcon(it) }
-                                            XBtn(i = 3, on = isLi && blk?.lt == "c", enabled = listOk, onClick = { ed.setList("c") }) { Ic("chk", it) }
-                                        }
-                                        XGroup {
-                                            XBtn(i = 4, enabled = isLi, onClick = { ed.indent(-1) }) { Ic("out", it) }
-                                            XBtn(i = 5, enabled = isLi, onClick = { ed.indent(1) }) { Ic("ind", it) }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    // poin / perataan melebar ke SAMPING (seperti tombol foto) di dalam baris ini, jadi tinggi dock tetap dan kursor tidak bergeser
                     Row(
                         Modifier.fillMaxWidth().height(DockH).padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -553,7 +554,9 @@ fun ToolDock(ed: Ed, vm: AppVM, act: Actions, showBar: Boolean) {
                         }
                         Spacer(Modifier.width(8.dp))
                         Row(
-                            Modifier.weight(1f).fillMaxHeight().horizontalScroll(rememberScrollState()),
+                            Modifier.weight(1f).fillMaxHeight()
+                                .androidx_onPos { rowX[0] = it }
+                                .horizontalScroll(rowScroll),
                             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically
                         ) {
                             // teks: tebal, miring, foto (kamera / galeri), stabilo coretan. Garis bawah ada di sheet "A".
@@ -561,8 +564,9 @@ fun ToolDock(ed: Ed, vm: AppVM, act: Actions, showBar: Boolean) {
                                 XBtn(on = K.B in fl && !noB, enabled = !noB, onClick = { ed.toggleFmt(K.B) }) { Ic("b", it) }
                                 XBtn(on = K.I in fl && !noI, enabled = !noI, onClick = { ed.toggleFmt(K.I) }) { Ic("i", it) }
                                 PhotoBtn(
+                                    modifier = Modifier.androidx_onPos { capX[0] = it },
                                     open = photoOpen, enabled = !cell && !selMode,
-                                    onToggle = { photoOpen = !photoOpen },
+                                    onToggle = { if (!photoOpen) ed.sub = 0; photoOpen = !photoOpen },
                                     onCamera = { photoOpen = false; ed.sub = 0; act.takePhoto(false) },
                                     onGallery = { photoOpen = false; ed.sub = 0; act.pickImages() }
                                 )
@@ -580,8 +584,36 @@ fun ToolDock(ed: Ed, vm: AppVM, act: Actions, showBar: Boolean) {
                             // Tombol yang tidak berlaku untuk blok yang sedang fokus (kutipan, kode, tabel, foto) meredup, tidak menghilang.
                             val ta = blk?.ta ?: ""
                             XGroup(i = 2) {
-                                DropBtn(isLi, ed.sub == 2, listOk, onClick = { photoOpen = false; ed.sub = if (ed.sub == 2) 0 else 2 }) { Ic("ul", it) }
-                                DropBtn(false, ed.sub == 1, alOk, onClick = { photoOpen = false; ed.sub = if (ed.sub == 1) 0 else 1 }) { AlignIcon(ta, it) }
+                                // butir: pemicu + jenis butir + inden melebar ke samping; kapsul sorot menandai wilayahnya (juga saat blok ini sudah berupa poin)
+                                RegionCap(isLi || ed.sub == 2, Modifier.androidx_onPos { capX[1] = it }) {
+                                    DropBtn(isLi, ed.sub == 2, listOk, onClick = { photoOpen = false; ed.sub = if (ed.sub == 2) 0 else 2 }) { Ic("ul", it) }
+                                    SideOpen(ed.sub == 2) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            XBtn(on = isLi && blk?.lt == "b", enabled = listOk, onClick = { ed.setList("b") }) { Ic("ul", it) }
+                                            XBtn(on = isLi && blk?.lt == "o", enabled = listOk, onClick = { ed.setList("o") }) { Ic("ol", it) }
+                                            XBtn(on = isLi && blk?.lt == "a", enabled = listOk, onClick = { ed.setList("a") }) { LetterListIcon(it) }
+                                            XBtn(on = isLi && blk?.lt == "c", enabled = listOk, onClick = { ed.setList("c") }) { Ic("chk", it) }
+                                            Spacer(Modifier.width(6.dp))
+                                            XBtn(enabled = isLi, onClick = { ed.indent(-1) }) { Ic("out", it) }
+                                            XBtn(enabled = isLi, onClick = { ed.indent(1) }) { Ic("ind", it) }
+                                            Spacer(Modifier.width(4.dp))
+                                        }
+                                    }
+                                }
+                                // perataan: pemicu + empat pilihan melebar ke samping
+                                RegionCap(ed.sub == 1, Modifier.androidx_onPos { capX[2] = it }) {
+                                    DropBtn(false, ed.sub == 1, alOk, onClick = { photoOpen = false; ed.sub = if (ed.sub == 1) 0 else 1 }) { AlignIcon(ta, it) }
+                                    SideOpen(ed.sub == 1) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            listOf("" to "aL", "c" to "aC", "r" to "aR", "j" to "aJ").forEach { (a, ic) ->
+                                                XBtn(on = ta == a, enabled = alOk, onClick = { ed.setAlign(a) }) {
+                                                    if (ic == "aJ") JustifyIcon(it) else Ic(ic, it)
+                                                }
+                                            }
+                                            Spacer(Modifier.width(4.dp))
+                                        }
+                                    }
+                                }
                             }
                             XGroup(i = 3) {
                                 XBtn(on = ed.recActive, enabled = !ed.recActive && !selMode, onClick = {
