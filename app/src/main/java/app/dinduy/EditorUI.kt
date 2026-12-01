@@ -946,6 +946,8 @@ fun TF(
                         val ctrl = e.isCtrlPressed
                         // Home / End dari keyboard layar (|< dan >| Gboard) datang tanpa ctrl: tetap berarti awal / akhir SELURUH catatan
                         val ne = e.nativeKeyEvent
+                        if (e.key == Key.DirectionLeft || e.key == Key.DirectionRight || e.key == Key.DirectionUp || e.key == Key.DirectionDown ||
+                            e.key == Key.MoveHome || e.key == Key.MoveEnd || e.key == Key.PageUp || e.key == Key.PageDown) ed.navKeyStamp()
                         val soft = ne.deviceId == android.view.KeyCharacterMap.VIRTUAL_KEYBOARD || (ne.flags and android.view.KeyEvent.FLAG_SOFT_KEYBOARD) != 0
                         when {
                             ctrl && e.key == Key.A -> { ed.selectAllKey(key); true }

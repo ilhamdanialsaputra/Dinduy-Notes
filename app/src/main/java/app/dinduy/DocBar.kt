@@ -272,7 +272,8 @@ private fun SideOpen(open: Boolean, content: @Composable () -> Unit) {
 @Composable
 private fun DropBtn(on: Boolean, open: Boolean, enabled: Boolean, i: Int = -1, onClick: () -> Unit, icon: @Composable (Color) -> Unit) {
     val pal = LocalPal.current
-    val hot = on || open
+    // Pemicu TIDAK ikut menyala: penandanya cukup kapsul wilayah + satu bulatan pilihan yang meluncur di dalamnya (dua sorot = membingungkan).
+    val hot = false
     val k by animateFloatAsState(if (open) 1.55f else 1f, M3E.spatialFast(), label = "dropk")
     Box(Modifier.popIn(i), contentAlignment = Alignment.BottomEnd) {
         XBtn(on = hot, enabled = enabled, onClick = onClick, content = icon)
@@ -589,10 +590,11 @@ fun ToolDock(ed: Ed, vm: AppVM, act: Actions, showBar: Boolean) {
                                     DropBtn(isLi, ed.sub == 2, listOk, onClick = { photoOpen = false; ed.sub = if (ed.sub == 2) 0 else 2 }) { Ic("ul", it) }
                                     SideOpen(ed.sub == 2) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
-                                            XBtn(on = isLi && blk?.lt == "b", enabled = listOk, onClick = { ed.setList("b") }) { Ic("ul", it) }
-                                            XBtn(on = isLi && blk?.lt == "o", enabled = listOk, onClick = { ed.setList("o") }) { Ic("ol", it) }
-                                            XBtn(on = isLi && blk?.lt == "a", enabled = listOk, onClick = { ed.setList("a") }) { LetterListIcon(it) }
-                                            XBtn(on = isLi && blk?.lt == "c", enabled = listOk, onClick = { ed.setList("c") }) { Ic("chk", it) }
+                                            val lts = listOf("b", "o", "a", "c")
+                                            SlideSeg(
+                                                count = 4, sel = if (isLi) lts.indexOf(blk?.lt ?: "") else -1, color = Color.Transparent, enabled = listOk,
+                                                onPick = { ed.setList(lts[it]) }
+                                            ) { k, c -> when (k) { 0 -> Ic("ul", c); 1 -> Ic("ol", c); 2 -> LetterListIcon(c); else -> Ic("chk", c) } }
                                             Spacer(Modifier.width(6.dp))
                                             XBtn(enabled = isLi, onClick = { ed.indent(-1) }) { Ic("out", it) }
                                             XBtn(enabled = isLi, onClick = { ed.indent(1) }) { Ic("ind", it) }
@@ -605,11 +607,11 @@ fun ToolDock(ed: Ed, vm: AppVM, act: Actions, showBar: Boolean) {
                                     DropBtn(false, ed.sub == 1, alOk, onClick = { photoOpen = false; ed.sub = if (ed.sub == 1) 0 else 1 }) { AlignIcon(ta, it) }
                                     SideOpen(ed.sub == 1) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
-                                            listOf("" to "aL", "c" to "aC", "r" to "aR", "j" to "aJ").forEach { (a, ic) ->
-                                                XBtn(on = ta == a, enabled = alOk, onClick = { ed.setAlign(a) }) {
-                                                    if (ic == "aJ") JustifyIcon(it) else Ic(ic, it)
-                                                }
-                                            }
+                                            val als = listOf("", "c", "r", "j")
+                                            SlideSeg(
+                                                count = 4, sel = als.indexOf(ta), color = Color.Transparent, enabled = alOk,
+                                                onPick = { ed.setAlign(als[it]) }
+                                            ) { k, c -> when (k) { 0 -> Ic("aL", c); 1 -> Ic("aC", c); 2 -> Ic("aR", c); else -> JustifyIcon(c) } }
                                             Spacer(Modifier.width(4.dp))
                                         }
                                     }

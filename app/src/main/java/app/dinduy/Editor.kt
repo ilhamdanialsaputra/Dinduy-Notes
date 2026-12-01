@@ -395,6 +395,8 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
             return
         }
         txtAt = android.os.SystemClock.uptimeMillis()
+        // ketikan sungguhan (bukan gema IME tepat sesudah undo / redo) = pengikut kursor aktif lagi
+        if (csFrozen && txtAt - csFrozeAt > 300L) csFrozen = false
         // kursor di celah antar blok: ketikan menyambung kedua blok, backspace menghapus celahnya
         val g0 = gap
         if (g0 != null) {
@@ -1640,6 +1642,9 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
     }
 
     private var csHoldUntil = 0L
+    /** true sesudah undo / redo: layar TIDAK menggulir mengejar kursor, supaya pengguna melihat jelas apa yang di-undo / di-redo. Dilepas oleh ketikan, sentuhan, atau tombol navigasi. */
+    private var csFrozen = false
+    private var csFrozeAt = 0L
     /** Salin / potong / tempel: layar TIDAK boleh menggulir mengejar kursor (tanpa lompatan, tanpa coba-ulang gulir). Pengikut kursor kembali normal saat mengetik berikutnya. */
     fun holdFollow(ms: Long = 1500L) { csHoldUntil = android.os.SystemClock.uptimeMillis() + ms; csPend = false; csTry = 0 }
 
@@ -1652,6 +1657,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         if (csBump < 0) return 0f   // hanya untuk berlangganan (dipakai coba-ulang)
         val sig = CsSig(key, v.selection.start, v.text.length, viewH, barNow())
         if (android.os.SystemClock.uptimeMillis() < csHoldUntil) { csSig = sig; csPend = false; return 0f }   // sedang salin / tempel: diam di tempat
+        if (csFrozen) { csSig = sig; csPend = false; csTry = 0; return 0f }   // baru undo / redo: layar diam sampai pengguna mengetik / menyentuh / menavigasi lagi
         val old = csSig
         if (sig != old) {
             csSig = sig
@@ -2960,6 +2966,20 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         return Pt(nk, if (up) rtOf(nk).t.length else 0)
     }
 
+    /**
+     * Langkah untuk MEMPERLUAS seleksi dengan panah kiri / kanan. Batas antar blok (akhir blok atas = awal blok bawah) tidak punya huruf yang bisa
+     * disorot, jadi langkah yang berhenti tepat di batas tampak "tidak terjadi apa-apa" (macet satu ketukan). Di sini melintasi batas langsung
+     * ikut menyertakan satu huruf di seberangnya, sehingga setiap ketukan panah selalu menambah / mengurangi sesuatu yang terlihat.
+     */
+    private fun stepSel(p: Pt, dir: Int): Pt? {
+        val to = stepPt(p, dir) ?: return null
+        if ((dir == 0 || dir == 1) && to.key != p.key) {
+            val l = rtOf(to.key).t.length
+            if (l > 0) return Pt(to.key, if (dir == 1) 1 else l - 1)
+        }
+        return to
+    }
+
     private fun extendJump(key: String, anchor: Int, oldCaret: Int, to: Pt) {
         val len = rtOf(key).t.length
         if (selOn) pf = to
@@ -3031,12 +3051,16 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         if (selOn) {
             val (lo, hi) = selSpan() ?: return false
             if (shift) {
-                val np = stepPt(pf ?: return false, dir)
+                val np = stepSel(pf ?: return false, dir)
                 if (np != null) { pf = np; revealPf() }
                 return true
             }
-            val t = if (dir == 0 || dir == 2) lo else hi
+            // Kiri / kanan: runtuh ke awal / akhir seleksi. Atas / bawah: runtuh lalu turun SATU baris dari ujung itu (bukan lompat ke ujung seleksi,
+            // yang untuk "Pilih semua" berarti dasar seluruh catatan).
+            val t0 = if (dir == 0 || dir == 2) lo else hi
             dropSel()
+            gap = null
+            val t = if (dir >= 2) (stepPt(t0, dir) ?: t0) else t0
             focusAt(t.key, t.off)
             return true
         }
@@ -3057,7 +3081,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         if (!edge) return false
         val from = Pt(key, caret)
         if (shift) {
-            val to = stepPt(from, dir) ?: return true
+            val to = stepSel(from, dir) ?: return true
             if (to == from) return true
             commit()
             selBack = from; selWho = 0; selDrag = false
@@ -3074,6 +3098,12 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
     // ---------- navigasi lintas blok dari IME, celah antar blok ----------
     /** Cap waktu sentuhan terakhir di area catatan (diisi NoteScreen). Perubahan seleksi tepat sesudah sentuhan = ketukan / seret pegangan milik field sendiri, bukan tombol panel Gboard. */
     @Volatile var touchAt = 0L
+        set(v) { field = v; csFrozen = false }        // sentuhan baru = pengguna ambil alih lagi: pengikut kursor boleh bekerja
+    /** Cap waktu tombol navigasi (panah / Home / End / PageUp / PageDown) terakhir. Perubahan seleksi tepat sesudahnya adalah AKIBAT tombol itu
+     *  (panah bawaan field mendarat di ujung blok), BUKAN perintah lompat |< >| dari IME: tanpa ini panah bawah yang mendarat di ujung blok
+     *  disangka >| dan melempar kursor ke dasar seluruh catatan. */
+    @Volatile var keyAt = 0L
+    fun navKeyStamp() { keyAt = android.os.SystemClock.uptimeMillis(); csFrozen = false }
     private var txtAt = 0L                        // cap waktu perubahan teks terakhir (peredam derau IME)
     private fun quiet() = android.os.SystemClock.uptimeMillis() - touchAt > 450L
 
@@ -3097,12 +3127,8 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
     private fun caretTo(from: Pt, dir: Int): Boolean {
         val to = stepPt(from, dir) ?: return true       // tidak ada tetangga: tetap di tempat
         if (to == from) return true
-        if (to.key != from.key && !isCellKey(from.key) && !isCellKey(to.key)) {
-            val a = idx(from.key)
-            val b = idx(to.key)
-            val up = if (dir == 0 || dir == 2) b else a   // blok yang berada di atas celah
-            if (a >= 0 && b >= 0 && kotlin.math.abs(a - b) == 1 && gapOk(up) && enterGap(blocks[up].id)) return true
-        }
+        // Panah selalu PINDAH LANGSUNG ke blok tetangga. Dulu ada persinggahan di "celah" antar blok (satu ketukan tanpa perubahan yang terlihat
+        // bila celahnya sempit) = terasa macet di ujung blok. Celah tetap bisa dipasang dengan mengetuknya.
         gap = null
         focusAt(to.key, to.off)
         return true
@@ -3148,8 +3174,8 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
             val to: Pt? = when {
                 ns.end <= 0 && d <= -2 -> firstPt()
                 ns.end >= n && d >= 2 -> lastPt()
-                d == 1 -> stepPt(from, 1)
-                d == -1 -> stepPt(from, 0)
+                d == 1 -> stepSel(from, 1)
+                d == -1 -> stepSel(from, 0)
                 else -> null
             }
             if (to != null) { pf = to; revealPf() }
@@ -3157,6 +3183,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
             return true
         }
         if (!quiet()) return false
+        if (android.os.SystemClock.uptimeMillis() - keyAt < 350L) return false   // akibat tombol panah / Home / End: biarkan perilaku bawaan field
         // IME diam (tak ada ketikan / sentuhan baru): perintah "geser lagi" yang tak mengubah apa pun = panah yang membentur ujung blok
         val idle = android.os.SystemClock.uptimeMillis() - txtAt > 1500L && v0.composition == null && old.composition == null
         if (ns.collapsed && os.collapsed) {
@@ -3737,6 +3764,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         // ukuran huruf adalah bagian dari langkah riwayat: undo / redo mengembalikannya bersama isi catatan
         if (s.fs >= 0 && s.fs != rawFs()) vm.upd(noteId) { it.copy(fs = s.fs) }
         gap = null
+        csFrozen = true; csFrozeAt = android.os.SystemClock.uptimeMillis(); csPend = false; csTry = 0
         val tc = tClr
         if (tc != null) {
             if (s.bl === tc.before) { if (title.isEmpty()) title = tc.text }

@@ -225,6 +225,7 @@ fun SlideSeg(
     sel: Int,
     i: Int = -1,
     color: Color = LocalPal.current.dockIn(),
+    enabled: Boolean = true,
     onPick: (Int) -> Unit,
     item: @Composable (Int, Color) -> Unit
 ) {
@@ -234,7 +235,7 @@ fun SlideSeg(
     val ch = 48.dp
     val x by animateFloatAsState(sel.toFloat(), spring(.58f, 380f), label = "segx")
     val dist = if (sel < 0) 0f else abs(sel - x).coerceAtMost(1f)
-    Box(Modifier.popIn(i).clip(RoundedCornerShape(50)).background(color).padding(3.dp)) {
+    Box(Modifier.popIn(i).graphicsLayer { alpha = if (enabled) 1f else .3f }.clip(RoundedCornerShape(50)).background(color).padding(3.dp)) {
         if (sel >= 0) Box(
             Modifier.offset { IntOffset((x * cw.toPx() - cw.toPx() * .38f * dist / 2f).roundToInt(), 0) }
                 .width(cw * (1f + .38f * dist)).height(ch)
@@ -246,7 +247,7 @@ fun SlideSeg(
                     if (sel == k) pal.op else (LocalDockFg.current ?: pal.os), M3E.effects(), label = "segc"
                 )
                 Box(
-                    Modifier.size(cw, ch).clip(RoundedCornerShape(17.dp)).clickable {
+                    Modifier.size(cw, ch).clip(RoundedCornerShape(17.dp)).clickable(enabled = enabled) {
                         if (sel != k) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onPick(k)
                     },
