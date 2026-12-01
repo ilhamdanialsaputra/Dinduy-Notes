@@ -113,7 +113,7 @@ class MergeT(val bid: String, val imgId: String, val after: Boolean)
 
 /** Satu kecocokan pada mode "cari dalam catatan". key "@t" = judul, selain itu kunci kolom teks. */
 data class FHit(val key: String, val s: Int, val e: Int)
-class Snap(val bl: List<Blk>, val key: String?, val sel: TextRange)
+class Snap(val bl: List<Blk>, val key: String?, val sel: TextRange, val fs: Int = -1)   // fs = Note.fs mentah saat langkah ini dibuat (0 = ikut bawaan, -1 = tak diketahui)
 
 /** Teks terseleksi yang sedang diangkat (tekan-tahan di atas seleksi): potongan awal untuk pratinjau, jumlah baris, jumlah huruf. */
 class TLift(val text: String, val lines: Int, val chars: Int)
@@ -253,7 +253,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         blocks = migrateImgText((n?.bl ?: emptyList()).ifEmpty { listOf(Blk()) })
         blocks.forEach { seed(it) }
         norm()
-        hist.add(Snap(blocks, null, TextRange.Zero))
+        hist.add(Snap(blocks, null, TextRange.Zero, rawFs()))
         // catatan yang sudah ada isinya dibuka di tampilan penuh; hanya catatan baru (kosong) langsung ke editor
         if (title.isNotBlank() || plainOf(blocks).isNotEmpty() || blocks.any { it.isObj || it.ik.isNotEmpty() }) reading = true
     }
@@ -361,6 +361,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
     fun onFocus(key: String) {
         titleFocus = false
         selImg = null; selObj = null
+        if (gap != null && key != gapHost()) gap = null
         caretMoved(key)
     }
 
@@ -386,31 +387,24 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
     fun onText(key: String, v0: TextFieldValue) {
         val old = tf[key] ?: return
         if (v0.text == old.text) {
-            val whole = v0.text.isNotEmpty() && !v0.selection.collapsed &&
-                v0.selection.min <= 1 && v0.selection.max >= v0.text.length
-            if (whole) {
-                // "Pilih semua" (Gboard / keyboard) memilih seluruh kolom: naikkan jadi seleksi seluruh catatan
-                if (!selOn) selectAllKey(key) else selAll()
-                return
-            }
-            // tombol "lompat ke awal/akhir teks" Gboard saat menyeleksi = setSelection(jangkar, ujung blok): perluas ke ujung catatan
-            if (!v0.selection.collapsed && !isCellKey(key)) {
-                val vl = v0.text.length
-                val toEnd = v0.selection.end >= vl && old.selection.end < vl - 1
-                val toStart = v0.selection.end <= 0 && old.selection.end > 1
-                if (toEnd || toStart) {
-                    ordRefresh()
-                    val k = (if (toEnd) ordList.lastOrNull() else ordList.firstOrNull())
-                    if (k != null && k != key) {
-                        extendJump(key, (v0.selection.start - 1).coerceAtLeast(0), (old.selection.end - 1).coerceAtLeast(0), Pt(k, if (toEnd) rtOf(k).t.length else 0))
-                        return
-                    }
-                }
-            }
+            // Perubahan seleksi dari IME (panah, Pilih, lompat |< >|, Pilih semua) yang membentur ujung blok diteruskan ke seluruh catatan
+            if (imeSel(key, old, v0)) return
             val v = clampSel(v0)
             tf[key] = v
-            if (v.selection != old.selection) { if (selEdit) dropSel(); caretMoved(key) }
+            if (v.selection != old.selection) { if (selEdit) dropSel(); if (gap != null) gap = null; caretMoved(key) }
             return
+        }
+        txtAt = android.os.SystemClock.uptimeMillis()
+        // kursor di celah antar blok: ketikan menyambung kedua blok, backspace menghapus celahnya
+        val g0 = gap
+        if (g0 != null) {
+            val gi = idx(g0)
+            if (key == gapHost() && gi >= 0 && gapOk(gi)) {
+                if (!v0.text.startsWith(Z)) { gapDelete(); return }
+                val ins = gapIns(old, v0)
+                if (ins != null) { gapType(gi, ins); return }
+            }
+            gap = null
         }
         if (selEdit && selSpan()?.let { it.first != it.second } == true && typeOverSel(key, v0)) return
         val oldRt = rtOf(key)
@@ -674,7 +668,9 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
     fun followViewport(newH: Float) {
         val old = vpPrev
         vpPrev = newH
-        if (old <= 0f || newH >= old - 0.5f) return
+        if (old <= 0f) return
+        if (newH > old + 0.5f) { growViewport(old, newH); return }
+        if (newH >= old - 0.5f) return
         androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
             val sc = scroll ?: return@withoutReadObservation
             if (reading || selOn || ink.on || titleFocus || findOn || mv != null) return@withoutReadObservation
@@ -733,6 +729,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
 
     /** Backspace dari event tombol (bukan lewat IME): kursor di awal blok -> lompat ke blok sebelumnya. true = ditangani. */
     fun backKey(key: String): Boolean {
+        if (gap != null && key == gapHost()) { gapDelete(); return true }
         if (isCellKey(key) || selOn) return false
         val v = tf[key] ?: return false
         if (!v.selection.collapsed || v.selection.start > 1) return false
@@ -1065,7 +1062,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         if (b.ty != "lnk" || (title.isEmpty() && image.isEmpty())) return
         val synced = hist[hi].bl === blocks || hist[hi].bl == blocks
         setBlock(i, b.copy(r = Rt(title.take(300)), pi = image))
-        if (synced) hist[hi] = Snap(blocks, hist[hi].key, hist[hi].sel)
+        if (synced) hist[hi] = Snap(blocks, hist[hi].key, hist[hi].sel, hist[hi].fs)
         dirty()
     }
 
@@ -2903,7 +2900,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         selImg = null; selObj = null; pickQuote = false; miniBar = false
         selAll()
         // seleksi field dibiarkan tidak kosong: Gboard menonaktifkan (abu-abu) tombol Salin/Potong kalau menganggap tak ada seleksi
-        if (v != null) tf[key] = v.copy(selection = if (len > 0) TextRange(1, len + 1) else TextRange(0, 1))
+        mirrorSel(key)
         caretMoved(key)
     }
 
@@ -2944,7 +2941,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
             selImg = null; selObj = null; pickQuote = false; miniBar = false
             pa = Pt(key, anchor.coerceIn(0, len)); pf = to; selOn = true
         }
-        tf[key]?.let { tf[key] = it.copy(selection = if (len > 0) TextRange(1, len + 1) else TextRange(0, 1)) }
+        mirrorSel(key)
         caretMoved(key)
         revealPf()
     }
@@ -2967,14 +2964,13 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         }
     }
 
-    /** Home/End (ctrl = awal/akhir seluruh teks). Saat seleksi aktif selalu lompat ke awal/akhir seluruh teks. */
+    /** Home/End. [ctrl] true = lompat ke awal/akhir SELURUH catatan (EditorUI mengirim true juga untuk Home/End dari keyboard layar, yaitu |< dan >| di Gboard).
+     *  Saat seleksi aktif selalu lompat ke awal/akhir seluruh catatan. */
     fun jumpKey(key: String, toEnd: Boolean, ctrl: Boolean, shift: Boolean): Boolean {
         if (!selOn && !ctrl) return false
-        ordRefresh()
-        val k = (if (toEnd) ordList.lastOrNull() else ordList.firstOrNull()) ?: return false
-        val to = Pt(k, if (toEnd) rtOf(k).t.length else 0)
+        val to = (if (toEnd) lastPt() else firstPt()) ?: return false
         if (selOn) {
-            if (shift) { pf = to; revealPf() } else { dropSel(); focusAt(to.key, to.off) }
+            if (shift) { pf = to; revealPf() } else { dropSel(); gap = null; focusAt(to.key, to.off) }
             return true
         }
         val v = tf[key] ?: return false
@@ -2986,13 +2982,24 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
             selBack = Pt(key, caret); selWho = 0; selDrag = false
             selImg = null; selObj = null; pickQuote = false; miniBar = false
             pa = Pt(key, anchor); pf = to; selOn = true
+            mirrorSel(key)
+            caretMoved(key)
             revealPf()
-        } else focusAt(to.key, to.off)
+        } else { gap = null; focusAt(to.key, to.off) }
         return true
     }
 
     /** dir: 0 kiri, 1 kanan, 2 atas, 3 bawah. true = tombol sudah ditangani (field tidak perlu memprosesnya). */
     fun navKey(key: String, dir: Int, shift: Boolean): Boolean {
+        // kursor sedang di celah antar blok: panah memindahkannya keluar dari celah (kiri / atas = ujung blok atas, kanan / bawah = awal blok bawah)
+        val gu = gap
+        if (gu != null && key == gapHost()) {
+            gap = null
+            if (idx(gu) >= 0 && !shift) {
+                if (dir == 0 || dir == 2) focusAt(gu, rtOf(gu).t.length) else focusAt(key, 0)
+                return true
+            }
+        }
         if (selOn) {
             val (lo, hi) = selSpan() ?: return false
             if (shift) {
@@ -3021,16 +3028,280 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         }
         if (!edge) return false
         val from = Pt(key, caret)
-        val to = stepPt(from, dir) ?: return true
-        if (to == from) return true
         if (shift) {
+            val to = stepPt(from, dir) ?: return true
+            if (to == from) return true
             commit()
             selBack = from; selWho = 0; selDrag = false
             selImg = null; selObj = null; pickQuote = false; miniBar = false
             pa = Pt(key, anchor); pf = to; selOn = true
+            mirrorSel(key)
+            caretMoved(key)
             revealPf()
-        } else focusAt(to.key, to.off)
+            return true
+        }
+        return caretTo(from, dir)
+    }
+
+    // ---------- navigasi lintas blok dari IME, celah antar blok ----------
+    /** Cap waktu sentuhan terakhir di area catatan (diisi NoteScreen). Perubahan seleksi tepat sesudah sentuhan = ketukan / seret pegangan milik field sendiri, bukan tombol panel Gboard. */
+    @Volatile var touchAt = 0L
+    private var txtAt = 0L                        // cap waktu perubahan teks terakhir (peredam derau IME)
+    private fun quiet() = android.os.SystemClock.uptimeMillis() - touchAt > 450L
+
+    private fun firstPt(): Pt? { ordRefresh(); return ordList.firstOrNull()?.let { Pt(it, 0) } }
+    private fun lastPt(): Pt? { ordRefresh(); return ordList.lastOrNull()?.let { Pt(it, rtOf(it).t.length) } }
+
+    private fun jumpNote(toEnd: Boolean) {
+        val to = (if (toEnd) lastPt() else firstPt()) ?: return
+        gap = null
+        focusAt(to.key, to.off)
+    }
+
+    /** Panah kiri / kanan yang membentur ujung blok: lanjut ke blok tetangga (lewat celah di antaranya bila ada). */
+    private fun caretCross(key: String, dir: Int) {
+        ordRefresh()
+        if (ordMap[key] == null) return
+        val len = rtOf(key).t.length
+        caretTo(Pt(key, if (dir == 0) 0 else len), dir)
+    }
+
+    private fun caretTo(from: Pt, dir: Int): Boolean {
+        val to = stepPt(from, dir) ?: return true       // tidak ada tetangga: tetap di tempat
+        if (to == from) return true
+        if (to.key != from.key && !isCellKey(from.key) && !isCellKey(to.key)) {
+            val a = idx(from.key)
+            val b = idx(to.key)
+            val up = if (dir == 0 || dir == 2) b else a   // blok yang berada di atas celah
+            if (a >= 0 && b >= 0 && kotlin.math.abs(a - b) == 1 && gapOk(up) && enterGap(blocks[up].id)) return true
+        }
+        gap = null
+        focusAt(to.key, to.off)
         return true
+    }
+
+    /**
+     * Seleksi field = CERMIN seleksi lintas blok. Harus tidak kosong (Gboard menonaktifkan Salin / Potong bila menganggap tak ada seleksi) dan sengaja
+     * BUKAN seluruh blok: jadi gerakan IME berikutnya (panah, lompat) terbaca sebagai perubahan, bukan gema seleksi yang sama.
+     */
+    private fun mirrorSel(key: String) {
+        val v = tf[key] ?: return
+        val n = v.text.length
+        val sel = if (n >= 4) TextRange(1, (1 + n) / 2) else if (n > 1) TextRange(1, n) else TextRange(0, 1)
+        if (v.selection != sel) tf[key] = v.copy(selection = sel)
+    }
+
+    /**
+     * Perubahan seleksi dari IME tanpa perubahan teks. Panel "pengeditan teks" Gboard menggerakkan kursor lewat setSelection di dalam SATU kolom
+     * (= satu blok), jadi panah / lompat selalu mentok di ujung blok. Di sini gerakan itu diterjemahkan ke seluruh catatan. true = sudah ditangani.
+     */
+    private fun imeSel(key: String, old: TextFieldValue, v0: TextFieldValue): Boolean {
+        val os = old.selection
+        val ns = v0.selection
+        val n = v0.text.length                     // panjang kolom, termasuk Z di indeks 0
+        // Pilih semua sungguhan: IME menyeleksi dari indeks 0 (sebelum Z) sampai ujung. Seleksi yang berjangkar di dalam blok (mulai >= 1),
+        // mis. Pilih + lompat dari awal blok, BUKAN pilih semua (dulu keduanya disamakan = seluruh catatan terseleksi).
+        if (n > 1 && !ns.collapsed && ns.start == 0 && ns.end >= n) {
+            if (selOn) selAll() else selectAllKey(key)
+            return true
+        }
+        if (selOn) {
+            if (ns == os) return true              // gema seleksi cermin
+            if (!quiet()) return false             // sentuhan di catatan: perilaku biasa (seleksi dilepas)
+            val from = pf ?: return false
+            if (ns.collapsed) {
+                // panah tanpa Pilih saat seleksi ada: runtuh ke ujung seleksi (kiri = awal, kanan = akhir)
+                val sp = selSpan() ?: return false
+                val t = if (ns.start <= os.start) sp.first else sp.second
+                dropSel(); gap = null; focusAt(t.key, t.off)
+                return true
+            }
+            val d = ns.end - os.end
+            val to: Pt? = when {
+                ns.end <= 0 && d <= -2 -> firstPt()
+                ns.end >= n && d >= 2 -> lastPt()
+                d == 1 -> stepPt(from, 1)
+                d == -1 -> stepPt(from, 0)
+                else -> null
+            }
+            if (to != null) { pf = to; revealPf() }
+            mirrorSel(key)
+            return true
+        }
+        if (!quiet()) return false
+        // IME diam (tak ada ketikan / sentuhan baru): perintah "geser lagi" yang tak mengubah apa pun = panah yang membentur ujung blok
+        val idle = android.os.SystemClock.uptimeMillis() - txtAt > 1500L && v0.composition == null && old.composition == null
+        if (ns.collapsed && os.collapsed) {
+            val c = ns.start
+            return when {
+                c <= 0 -> { if (os.start > 1) jumpNote(false) else caretCross(key, 0); true }      // |< dari tengah blok / panah kiri di awal blok
+                c >= n && os.start < n - 1 -> { jumpNote(true); true }                             // >| dari tengah blok
+                c >= n && ns == os && idle -> { caretCross(key, 1); true }                         // panah kanan / >| di ujung blok
+                else -> false
+            }
+        }
+        if (!ns.collapsed) {
+            // seleksi berjangkar di dalam blok (Pilih + panah / lompat): ujung bergerak (end) menembus batas blok
+            val e = ns.end
+            val d = e - os.end
+            val to: Pt? = when {
+                e <= 0 && ns.start >= 1 -> if (d <= -2) firstPt() else stepPt(Pt(key, 0), 0)
+                e >= n && d >= 2 -> lastPt()
+                e >= n && ns == os && idle -> stepPt(Pt(key, n - 1), 1)
+                else -> null
+            }
+            if (to == null) return false
+            extendJump(key, (ns.start - 1).coerceAtLeast(0), (os.end - 1).coerceAtLeast(0), to)
+            return true
+        }
+        return false
+    }
+
+    // ---- celah antar blok ----
+    /**
+     * Kursor di celah (ruang pemisah) antara dua blok teks: id blok DI ATAS celah. Fokus asli ditaruh di awal blok di bawahnya (supaya keyboard tetap
+     * punya kolom untuk menerima ketikan); NoteScreen menggambar kursornya di celah (lihat [gapShown]).
+     */
+    var gap by mutableStateOf<String?>(null)
+    fun dropGap() { if (gap != null) gap = null }
+    fun gapHost(): String? {
+        val u = gap ?: return null
+        val i = idx(u)
+        return if (i >= 0) blocks.getOrNull(i + 1)?.id else null
+    }
+    private fun flowT(b: Blk) = b.ty == "p" || b.ty == "h" || b.ty == "li"
+    /** Celah sesudah blok ke-[i] ada artinya hanya bila kedua blok di sampingnya teks biasa (paragraf / judul / poin). */
+    private fun gapOk(i: Int): Boolean {
+        val u = blocks.getOrNull(i) ?: return false
+        val l = blocks.getOrNull(i + 1) ?: return false
+        return flowT(u) && flowT(l)
+    }
+    fun gapShown(): Boolean {
+        if (gap == null || reading || selOn || ink.on || titleFocus || mv != null) return false
+        val h = gapHost() ?: return false
+        return focus == h
+    }
+
+    /** Pasang kursor di celah sesudah blok [uId]. */
+    fun enterGap(uId: String): Boolean {
+        val i = idx(uId)
+        if (i < 0 || !gapOk(i)) return false
+        val l = blocks[i + 1]
+        commit()
+        selImg = null; selObj = null; pickQuote = false; miniBar = false
+        if (selOn) dropSel()
+        gap = uId
+        focusAt(l.id, 0)
+        return true
+    }
+
+    /** Id blok di atas celah yang berada di titik [p] (ruang konten), atau null. Celah = ruang antara dasar teks blok atas dan atas teks blok bawah. */
+    fun gapAt(p: Offset): String? {
+        val bl = blocks
+        for (i in 0 until bl.size - 1) {
+            if (!gapOk(i)) continue
+            val u = bl[i]
+            val l = bl[i + 1]
+            val lu = lays[u.id] ?: continue
+            val pu = kpos[u.id] ?: continue
+            val pl = kpos[l.id] ?: continue
+            val top = pu.y + lu.size.height
+            val bot = pl.y
+            if (bot - top < 3f * dens) continue
+            if (p.y > top && p.y < bot) return u.id
+        }
+        return null
+    }
+
+    /** Tombol Delete (maju) di celah = hapus celah. */
+    fun delKey(key: String): Boolean {
+        if (gap != null && key == gapHost()) { gapDelete(); return true }
+        return false
+    }
+
+    private fun gapDelete() {
+        val u = gap ?: return
+        val i = idx(u)
+        if (i < 0 || !gapOk(i)) { gap = null; return }
+        gapJoin(i, Rt())
+    }
+
+    /** Ketikan di celah: teks yang disisipkan di awal kolom blok bawah, atau null bila perubahannya bukan sisipan murni di awal. */
+    private fun gapIns(old: TextFieldValue, v0: TextFieldValue): String? {
+        val ot = old.text
+        val nt = v0.text
+        if (!nt.startsWith(Z) || nt.length <= ot.length) return null
+        val tail = ot.substring(1)
+        if (!nt.endsWith(tail)) return null
+        return nt.substring(1, nt.length - tail.length).takeIf { it.isNotEmpty() }
+    }
+
+    private fun gapType(i: Int, ins: String) {
+        if (ins == "\n") {                         // Enter di celah: baris kosong baru di antara kedua blok
+            commit()
+            gap = null
+            val nb = Blk()
+            blocks = blocks.toMutableList().also { it.add(i + 1, nb) }
+            seed(nb)
+            focusAt(nb.id, 0)
+            afterStructural()
+            return
+        }
+        gapJoin(i, Rt(ins))
+    }
+
+    /** Menyatukan blok [i] dan [i]+1 menjadi satu blok; [mid] (boleh kosong) terletak di antara keduanya. Kursor jatuh tepat sesudah [mid]. */
+    private fun gapJoin(i: Int, mid: Rt) {
+        val u = blocks[i]
+        val l = blocks[i + 1]
+        commit()
+        gap = null
+        if (u.r.t.isEmpty()) {
+            // blok atas kosong: cukup dibuang, jenis blok bawah (judul / poin) dipertahankan
+            val nl = l.copy(r = mid + l.r)
+            blocks = blocks.toMutableList().also { it[i + 1] = nl; it.removeAt(i) }
+            tf.remove(u.id)
+            tf[l.id] = TextFieldValue(Z + nl.r.t, TextRange(mid.t.length + 1))
+            focusAt(l.id, mid.t.length)
+        } else {
+            val at = u.r.t.length + mid.t.length
+            val nu = u.copy(r = u.r + mid + l.r)
+            blocks = blocks.toMutableList().also { it[i] = nu; it.removeAt(i + 1) }
+            tf.remove(l.id)
+            tf[u.id] = TextFieldValue(Z + nu.r.t, TextRange(at + 1))
+            focusAt(u.id, at)
+        }
+        afterStructural()
+    }
+
+    /**
+     * Area catatan MELEBAR (keyboard menyusut, mis. dari panel emoji yang tinggi kembali ke huruf; sheet menutup). Kursor yang tadinya menempel di tepi
+     * bawah area terlihat (didorong naik oleh keyboard) diikuti: layar ikut turun sehingga kursor tetap tepat di atas keyboard, bukan tertinggal
+     * tinggi di layar dengan ruang kosong di bawahnya.
+     */
+    private fun growViewport(old: Float, newH: Float) {
+        androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
+            val sc = scroll ?: return@withoutReadObservation
+            if (reading || selOn || ink.on || titleFocus || findOn || mv != null) return@withoutReadObservation
+            val key = focus ?: return@withoutReadObservation
+            val v = tf[key] ?: return@withoutReadObservation
+            if (!v.selection.collapsed) return@withoutReadObservation
+            val lay = lays[key] ?: return@withoutReadObservation
+            val pos = kpos[key] ?: return@withoutReadObservation
+            if (lsh[key] != 1 || layLen[key] != v.text.length) return@withoutReadObservation
+            val lt = lay.layoutInput.text.length
+            val r = lay.getCursorRect(toLay(key, v.selection.start - 1).coerceIn(0, lt))
+            val bot = pos.y + r.bottom
+            val sv = sc.value
+            val clr = cursorClear()
+            // menempel di tepi bawah area lama (dalam satu baris), dan masih terlihat di area baru
+            if (bot < sv + old - clr - (r.bottom - r.top) - 14f * dens) return@withoutReadObservation
+            if (bot > sv + newH - clr + 2f) return@withoutReadObservation
+            val want = (bot - newH + clr).coerceAtLeast(0f)
+            val d = want - sv
+            if (d < -0.5f) sc.dispatchRawDelta(d)
+            Unit
+        }
     }
 
     fun selAll() {
@@ -3343,16 +3614,34 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         cJob?.cancel()
         typed = 0
         if (!ink.noRescue) blocks = inkRescue(hist[hi].bl, blocks, bpos, dens)   // coretan dari blok yang hilang dipindah, bukan dibuang
-        if (hist[hi].bl == blocks) return
+        if (hist[hi].bl == blocks && hist[hi].fs == rawFs()) return
         while (hist.size > hi + 1) hist.removeAt(hist.size - 1)
-        hist.add(Snap(blocks, focus, focus?.let { tf[it]?.selection } ?: TextRange.Zero))
+        hist.add(Snap(blocks, focus, focus?.let { tf[it]?.selection } ?: TextRange.Zero, rawFs()))
         if (hist.size > 150) hist.removeAt(0)
         hi = hist.size - 1
         tick++
     }
 
-    val canUndo: Boolean get() { tick; return hi > 0 || hist[hi].bl != blocks }
+    val canUndo: Boolean get() { tick; return hi > 0 || hist[hi].bl != blocks || hist[hi].fs != rawFs() }
     val canRedo: Boolean get() { tick; return hi < hist.size - 1 }
+
+    /** Ukuran huruf catatan apa adanya (0 = ikut bawaan aplikasi). */
+    private fun rawFs(): Int = vm.note(noteId)?.fs ?: 0
+    private var fsJob: Job? = null
+
+    /**
+     * Ubah ukuran huruf catatan SEBAGAI langkah riwayat. Menggeser slider memanggil ini puluhan kali: keadaan SEBELUM geseran disimpan sekali di awal,
+     * keadaan sesudahnya disimpan setelah geseran berhenti, jadi satu geseran = satu langkah undo (bukan satu langkah per piksel).
+     */
+    fun setFs(v: Int) {
+        val nv = v.coerceIn(14, 30)
+        if (vm.noteFs(noteId) == nv) return
+        if (fsJob?.isActive != true) commit()
+        vm.upd(noteId) { it.copy(fs = nv) }
+        fsJob?.cancel()
+        fsJob = scope.launch { delay(450L); commit() }
+        tick++
+    }
 
 /**
      * Coretan lama (atau yang belum berjangkar) dipasangi jangkar huruf berdasarkan posisinya sekarang di layar, jadi tidak ada lompatan.
@@ -3385,7 +3674,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
             if (add == null && keep === b.ik) b else b.copy(ik = keep + (add ?: emptyList()))
         }
         blocks = nb
-        hist[hi] = Snap(nb, hist[hi].key, hist[hi].sel)
+        hist[hi] = Snap(nb, hist[hi].key, hist[hi].sel, hist[hi].fs)
         vm.syncInk(noteId, inkSyncP(nb))   // simpan jangkarnya supaya ekspor PDF catatan lama juga akurat
     }
 
@@ -3404,6 +3693,9 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
     }
 
     private fun load(s: Snap) {
+        // ukuran huruf adalah bagian dari langkah riwayat: undo / redo mengembalikannya bersama isi catatan
+        if (s.fs >= 0 && s.fs != rawFs()) vm.upd(noteId) { it.copy(fs = s.fs) }
+        gap = null
         blocks = s.bl
         reseedAll()
         selImg = null; selObj = null

@@ -522,6 +522,59 @@ private fun HBox(modifier: Modifier, content: @Composable androidx.compose.found
 }
 
 /** Catat posisi kolom teks di ruang konten, dipakai seleksi lintas blok (mode baca maupun mode ketik). */
+/**
+ * Ketukan singkat tepat di celah antar blok = pasang kursor di celah itu. Sekaligus mencatat sentuhan terakhir (Ed.touchAt) supaya Ed bisa
+ * membedakan ketukan di layar dari tombol panel Gboard. Tidak mengonsumsi apa pun kecuali ketukan yang jatuh di celah.
+ */
+private fun Modifier.gapTap(ed: Ed): Modifier = pointerInput(ed) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        ed.touchAt = android.os.SystemClock.uptimeMillis()
+        val slop = viewConfiguration.touchSlop
+        var tap = true
+        while (true) {
+            val ev = awaitPointerEvent(PointerEventPass.Initial)
+            ed.touchAt = android.os.SystemClock.uptimeMillis()
+            val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+            if (ev.changes.size > 1 || (c.position - down.position).getDistance() > slop || c.uptimeMillis - down.uptimeMillis > 350L) tap = false
+            if (!c.pressed) {
+                if (tap && !ed.reading && !ed.selOn && !ed.ink.on && ed.mv == null && !ed.titleFocus) {
+                    val g = ed.gapAt(c.position)
+                    if (g != null && ed.enterGap(g)) c.consume()
+                }
+                break
+            }
+        }
+    }
+}
+
+/** Kursor berkedip di celah antar blok (lihat Ed.gap). */
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.GapCaret(ed: Ed) {
+    if (!ed.gapShown()) return
+    val pal = LocalPal.current
+    val blink by androidx.compose.animation.core.rememberInfiniteTransition(label = "gapBlink").animateFloat(
+        1f, 0f,
+        androidx.compose.animation.core.infiniteRepeatable(tween(560, easing = androidx.compose.animation.core.LinearEasing), androidx.compose.animation.core.RepeatMode.Reverse),
+        label = "gapBlinkA"
+    )
+    Canvas(Modifier.matchParentSize()) {
+        val u = ed.gap ?: return@Canvas
+        val l = ed.blocks.getOrNull(ed.idx(u) + 1) ?: return@Canvas
+        val lu = ed.lays[u] ?: return@Canvas
+        val ll = ed.lays[l.id] ?: return@Canvas
+        val pu = ed.kpos[u] ?: return@Canvas
+        val pl = ed.kpos[l.id] ?: return@Canvas
+        val top = pu.y + lu.size.height
+        val mid = (top + pl.y) / 2f
+        val h = (ll.getLineBottom(0) - ll.getLineTop(0)).coerceAtLeast(10.dp.toPx())
+        val cr = ll.getCursorRect(ed.toLay(l.id, 0).coerceIn(0, ll.layoutInput.text.length))
+        val x = pl.x + cr.left + 1.dp.toPx()
+        val w = 2.dp.toPx()
+        drawLine(pal.p.copy(alpha = blink.coerceIn(.12f, 1f)), Offset(x, mid - h / 2f), Offset(x, mid + h / 2f), w, androidx.compose.ui.graphics.StrokeCap.Round)
+    }
+}
+
 private fun Modifier.trackPos(ed: Ed, key: String): Modifier = onGloballyPositioned { c ->
     val cc = ed.contentCoords
     if (cc != null && cc.isAttached && c.isAttached) {
@@ -864,7 +917,7 @@ fun TF(
         val selCols = androidx.compose.foundation.text.selection.LocalTextSelectionColors.current
         @Suppress("DEPRECATION")
         val clipM = androidx.compose.ui.platform.LocalClipboardManager.current
-        val hideNative = ed.selOn   // seleksi editor aktif: sembunyikan kursor + pegangan bawaan field supaya tidak dobel
+        val hideNative = ed.selOn || (ed.gapShown() && ed.gapHost() == key)   // seleksi editor aktif: sembunyikan kursor + pegangan bawaan field supaya tidak dobel
         val cols = if (hideNative) androidx.compose.foundation.text.selection.TextSelectionColors(Color.Transparent, Color.Transparent) else selCols
         CompositionLocalProvider(
             LocalViewConfiguration provides vcNoLong,
@@ -890,6 +943,9 @@ fun TF(
                     .onPreviewKeyEvent { e ->
                         if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                         val ctrl = e.isCtrlPressed
+                        // Home / End dari keyboard layar (|< dan >| Gboard) datang tanpa ctrl: tetap berarti awal / akhir SELURUH catatan
+                        val ne = e.nativeKeyEvent
+                        val soft = ne.deviceId == android.view.KeyCharacterMap.VIRTUAL_KEYBOARD || (ne.flags and android.view.KeyEvent.FLAG_SOFT_KEYBOARD) != 0
                         when {
                             ctrl && e.key == Key.A -> { ed.selectAllKey(key); true }
                             (ctrl && e.key == Key.C) || e.key == Key.Copy ->
@@ -903,8 +959,9 @@ fun TF(
                                     true
                                 } else { ed.fxArmPaste(clipM.getText()?.text); false }
                             e.key == Key.Backspace && !ctrl && !e.isAltPressed -> ed.backKey(key)   // shift boleh aktif: Gboard mengirim Backspace dengan meta SHIFT saat mode kapital
-                            e.key == Key.MoveHome -> ed.jumpKey(key, false, ctrl, e.isShiftPressed)
-                            e.key == Key.MoveEnd -> ed.jumpKey(key, true, ctrl, e.isShiftPressed)
+                            e.key == Key.Delete && !ctrl -> ed.delKey(key)
+                            e.key == Key.MoveHome -> ed.jumpKey(key, false, ctrl || soft, e.isShiftPressed)
+                            e.key == Key.MoveEnd -> ed.jumpKey(key, true, ctrl || soft, e.isShiftPressed)
                             e.key == Key.PageUp -> ed.selOn && ed.jumpKey(key, false, true, e.isShiftPressed)
                             e.key == Key.PageDown -> ed.selOn && ed.jumpKey(key, true, true, e.isShiftPressed)
                             e.key == Key.DirectionLeft -> ed.navKey(key, 0, e.isShiftPressed)
@@ -920,7 +977,7 @@ fun TF(
                         else if (ed.liveFocus == key) { ed.liveFocus = null; ed.focusDroppedAt = android.os.SystemClock.uptimeMillis() }
                     }
                     .wordTap(
-                        onTap = { if (ed.selEdit) ed.dropSel() },
+                        onTap = { ed.dropGap(); if (ed.selEdit) ed.dropSel() },
                         onDouble = { pos ->
                             val l = lay
                             if (l != null) {
@@ -3154,6 +3211,7 @@ fun NoteScreen(vm: AppVM, ed: Ed, act: Actions) {
                     Modifier.widthIn(max = 700.dp).fillMaxWidth().padding(horizontal = 24.dp)
                         .onSizeChanged { ed.widthDp = with(density) { it.width.toDp().value } }
                         .onGloballyPositioned { ed.contentCoords = it }
+                        .gapTap(ed)
                         .inkInput(ed, vm, scroll)
                         .holdDrag(
                             true,
@@ -3161,9 +3219,11 @@ fun NoteScreen(vm: AppVM, ed: Ed, act: Actions) {
                             onStart = { pos -> !ed.ink.on && !ed.ink.busy && ed.mv == null && (ed.tlBegin(pos, pos.y - scroll.value) || ed.selLong(pos, pos.y - scroll.value)) },
                             onMove = { pos, _ -> if (ed.tl != null) ed.tlMove(pos, pos.y - scroll.value) else ed.selMove(pos, pos.y - scroll.value) },
                             onEnd = { ok -> if (ed.tl != null) ed.tlEnd(ok) else ed.selEnd() },
-                            lead = 70L,
+                            // lead negatif = tahan lebih lama (~250 ms) sebelum seleksi terpicu: jari yang berhenti sejenak saat menggulir tidak lagi menyeleksi teks
+                            lead = -250L,
                             // tekan-tahan di area judul = milik judul (seleksi judul sendiri), isi catatan jangan ikut terseleksi / menggulir
-                            accept = { pos -> ed.titleRect?.contains(pos) != true }
+                            // sentuhan yang menghentikan gulir / lontaran yang masih berjalan juga bukan awal seleksi
+                            accept = { pos -> ed.titleRect?.contains(pos) != true && !scroll.isScrollInProgress }
                         )
                         .transcriptReveal(ed, trFx, pal)
                         .drawWithContent { inkContent(ed.ink) }
@@ -3239,6 +3299,7 @@ fun NoteScreen(vm: AppVM, ed: Ed, act: Actions) {
                             }
                         )
                     }
+                    GapCaret(ed)
                     InkLayers(ed, vm, scroll)
                     if (ed.selOn && ed.tl == null) SelHandles(ed)
                     SelBubble(ed, vm, act) { scroll.value }   // selalu ada di komposisi supaya bisa animasi keluar; scroll dibaca lewat lambda (fase layout)

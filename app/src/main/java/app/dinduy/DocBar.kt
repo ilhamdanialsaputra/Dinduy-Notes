@@ -1001,7 +1001,7 @@ fun DocSheet(ed: Ed, act: Actions, vm: AppVM, sheetPxOf: () -> Int, kbNow: () ->
                                         T("Text size", 17f, 500, pal.os)
                                         T("${vm.noteFs(ed.noteId)} px", 16f, 600, pal.p)
                                     }
-                                    BigSlider(vm.noteFs(ed.noteId).toFloat(), 14f, 30f) { v -> vm.upd(ed.noteId) { it.copy(fs = v.toInt()) } }
+                                    BigSlider(vm.noteFs(ed.noteId).toFloat(), 14f, 30f) { v -> ed.setFs(v.toInt()) }
                                 }
                                 Spacer(Modifier.height(8.dp))
                                 SRow(on = ty == "p", enabled = !convOff, icon = { T("T", 20f, 700, pal.os) }, label = { T("Plain text", 17f, 500, pal.os) }) {
