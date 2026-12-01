@@ -687,8 +687,7 @@ class AppVM(app: Application) : AndroidViewModel(app) {
     val fastIn = HashSet<String>()
 
     /**
-     * Salinan diletakkan TEPAT di bawah aslinya (kunci urut sedikit lebih kecil, kelompok sematan dan kolom yang sama), bukan di puncak daftar
-     * atau dengan kunci urut kembar yang membuat letaknya acak. Beranda lalu menggulir ke salinan pertama bila belum terlihat.
+     * 1 kolom: salinan diletakkan TEPAT di bawah aslinya (kunci urut sedikit lebih kecil, kelompok sematan dan kolom yang sama).
      */
     private fun cloneAfter(d: Note, t: Long): Note {
         val c = d.copy(id = uid(), t = (d.t.ifEmpty { "Untitled" }) + " (copy)", u = t, c = t, o = sortKey(d) - 1L, a = false, rm = 0L, rr = "", rd = 0L)
@@ -697,18 +696,52 @@ class AppVM(app: Application) : AndroidViewModel(app) {
         return c
     }
 
+    /** 2 kolom: salinan bernomor urut [key] (di atas semua catatan sekelompok), tanpa kolom bawaan; kolomnya ditetapkan oleh pemanggil. */
+    private fun cloneTop(d: Note, t: Long, key: Long): Note {
+        val c = d.copy(id = uid(), t = (d.t.ifEmpty { "Untitled" }) + " (copy)", u = t, c = t, o = key, a = false, rm = 0L, rr = "", rd = 0L)
+        fastIn.add(c.id)
+        return c
+    }
+
     fun duplicate(id: String) = duplicateAll(listOf(id))
 
-    /** Gandakan beberapa catatan sekaligus: satu kali simpan, satu pesan. */
+    /**
+     * Gandakan beberapa catatan sekaligus: satu kali simpan, satu pesan.
+     *
+     * 1 kolom: tiap salinan tepat di bawah aslinya.
+     * 2 kolom: salinan selalu masuk di BARISAN TERATAS kelompoknya (disematkan / tidak), mengisi ruang kosong dari kiri secara selang-seling
+     * (salinan ke-1 kiri, ke-2 kanan, dst). Catatan lain bergeser satu slot menurut urutan baca: bila jumlah salinan ganjil, semua catatan
+     * sekelompok bertukar sisi kiri <-> kanan (aslinya yang tadi di kiri jadi di kanan); bila genap, sisinya tetap dan hanya turun.
+     * Kolom ditetapkan langsung di sini (bukan dihitung ulang oleh tata letak), jadi hasilnya pasti dan tidak berkedip.
+     */
     fun duplicateAll(ids: List<String>) {
-        val src = ids.mapNotNull { note(it) }
+        val src = ids.distinct().mapNotNull { note(it) }
         if (src.isEmpty()) return
         val t = now
         var first: String? = null
-        for (d in src) {
-            val c = cloneAfter(d, t)
-            docs.add(0, c)
-            if (first == null) first = c.id
+        if (pr.cols == 2) {
+            val ordered = src.sortedWith(compareByDescending<Note> { it.p }.thenByDescending { sortKey(it) }.thenBy { it.id })
+            val setL = HashMap<String, Int>()
+            for (pinned in booleanArrayOf(true, false)) {
+                val grp = ordered.filter { it.p == pinned }
+                if (grp.isEmpty()) continue
+                val peers = docs.filter { !it.a && it.dt == 0L && it.p == pinned && !(hideLabeled && it.lb.isNotEmpty()) }
+                var top = t
+                for (n in peers) top = maxOf(top, sortKey(n))
+                val made = grp.mapIndexed { j, d -> cloneTop(d, t, top + (grp.size - j)) }
+                val vis = made.filter { !(hideLabeled && it.lb.isNotEmpty()) }
+                if (vis.size % 2 == 1) for (n in peers) lanes[n.id]?.let { setL[n.id] = 1 - it }
+                vis.forEachIndexed { j, c -> setL[c.id] = j % 2 }
+                for (c in made.asReversed()) docs.add(0, c)
+                if (first == null) first = made.first().id
+            }
+            for ((k, v) in setL) lanes[k] = v
+        } else {
+            for (d in src) {
+                val c = cloneAfter(d, t)
+                docs.add(0, c)
+                if (first == null) first = c.id
+            }
         }
         save(); saveLanes()
         show(if (src.size == 1) "Note duplicated" else "${src.size} notes duplicated")

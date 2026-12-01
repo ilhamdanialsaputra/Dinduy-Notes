@@ -3401,7 +3401,7 @@ fun SelBubble(ed: Ed, vm: AppVM, act: Actions, scrollY: () -> Int) {
             try {
                 if (!ed.selOn) return@OnPrimaryClipChangedListener
                 val t = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString() ?: return@OnPrimaryClipChangedListener
-                if (t != ed.selText()) return@OnPrimaryClipChangedListener
+                if (t != ed.selText(false) && t != ed.selText()) return@OnPrimaryClipChangedListener
                 val md = ed.selMd()
                 if (md.isNotEmpty() && md != t) cm.setPrimaryClip(android.content.ClipData.newPlainText("Dinduy", md))
             } catch (_: Exception) {}
@@ -3723,9 +3723,12 @@ private fun TitleEditor(
     var tfv by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(ed.title)) }
     if (tfv.text != ed.title) tfv = androidx.compose.ui.text.input.TextFieldValue(ed.title, TextRange(minOf(tfv.selection.end, ed.title.length)))
     var tLay by remember { mutableStateOf<TextLayoutResult?>(null) }
-    val tSel = tfv.selection.takeIf { !it.collapsed && ed.titleFocus }?.let { it.min to it.max }
+    val tSelNative = tfv.selection.takeIf { !it.collapsed && ed.titleFocus }?.let { it.min to it.max }
     val tCols = androidx.compose.foundation.text.selection.LocalTextSelectionColors.current
     val text = tfv.text
+    // seleksi isi catatan menutup seluruh isi ("Pilih semua"): judul ikut menyala terseleksi (derivedStateOf: recompose hanya saat nilainya berbalik)
+    val tAll by remember(ed) { androidx.compose.runtime.derivedStateOf { ed.titleSel } }
+    val tSel = tSelNative ?: if (tAll && text.isNotEmpty()) (0 to text.length) else null
     // gelombang juga diam selama ada teks judul yang diseleksi (dulu terus menggambar ulang judul, itu yang membuat seleksi lag)
     val typing = ed.titleFocus || ed.focus != null || !calm || !tfv.selection.collapsed
     LaunchedEffect(typing, anim.introOn, gsx) {
@@ -3853,7 +3856,7 @@ private fun TitleEditor(
             cursorBrush = SolidColor(pal.p),
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Next),
             keyboardActions = KeyboardActions(onNext = { firstText() }),
-            modifier = Modifier.fillMaxWidth().selGlow(tSel, pal.p, { it - 1 }, { tLay }, { tfv.selection }).focusProperties { canFocus = !ed.ink.on }.focusRequester(titleFr)
+            modifier = Modifier.fillMaxWidth().selGlow(tSel, pal.p, { it - 1 }, { tLay }, { if (tAll) 1 else tfv.selection }).focusProperties { canFocus = !ed.ink.on }.focusRequester(titleFr)
                 .onFocusChanged {
                     ed.titleFocus = it.isFocused
                     if (it.isFocused) { ed.selImg = null; ed.selObj = null }

@@ -1258,6 +1258,7 @@ fun HomeScreen(vm: AppVM, nav: Nav, act: Actions, openDrawer: () -> Unit, onSmal
             if (cols == 2) {
                 // 2 kolom: semua kartu sudah tersusun, posisinya diketahui; geser seminimal mungkin sampai kartu itu utuh terlihat
                 withFrameNanos { }
+                if (rects[id] == null) withFrameNanos { }   // salinan baru: tata letak belum sempat menghitung posisinya
                 val r = rects[id] ?: return@LaunchedEffect
                 val topPx2 = with(dens) { (sat + 72.dp).toPx() }
                 val botPx2 = vpH[0] - with(dens) { 24.dp.toPx() }
@@ -1268,7 +1269,8 @@ fun HomeScreen(vm: AppVM, nav: Nav, act: Actions, openDrawer: () -> Unit, onSmal
                     bot > botPx2 -> if (r[3] <= botPx2 - topPx2) bot - botPx2 else top - topPx2
                     else -> 0f
                 }
-                if (d2 != 0f) scroll.animateScrollBy(d2, tween(320, easing = Emph))
+                // durasi ikut jarak: loncat jauh ke puncak tetap mulus, bukan menyentak
+                if (d2 != 0f) scroll.animateScrollBy(d2, tween((300 + kotlin.math.abs(d2) / 8f).toInt().coerceIn(320, 650), easing = Emph))
                 return@LaunchedEffect
             }
             val topPx = with(dens) { (sat + 72.dp).toPx() }

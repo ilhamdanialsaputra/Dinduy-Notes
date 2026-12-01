@@ -2452,6 +2452,24 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         return if (lessPt(f, a)) f to a else a to f
     }
 
+    /**
+     * Seleksi menutup SELURUH isi catatan (dari awal blok pertama sampai akhir blok terakhir, mis. "Pilih semua"):
+     * judul ikut terseleksi. Disalin, dipotong, dihapus, atau ditimpa bersama isinya. Seleksi kosong / catatan tanpa isi tidak dihitung.
+     */
+    val titleSel: Boolean get() {
+        if (!selOn || title.isEmpty()) return false
+        val sp = selSpan() ?: return false
+        if (sp.first == sp.second) return false
+        val ks = selKeys()
+        if (ks.isEmpty()) return false
+        val last = ks.last()
+        return sp.first.key == ks.first() && sp.first.off <= 0 && sp.second.key == last && sp.second.off >= rtOf(last).t.length
+    }
+
+    /** Judul yang dihapus bersama seleksi: undo (riwayat isi) mengembalikannya, redo menghapusnya lagi. */
+    private class TClr(val before: List<Blk>, val after: List<Blk>, val text: String)
+    private var tClr: TClr? = null
+
     /** Rentang terseleksi pada satu kolom teks, atau null. */
     /** Tanda tangan seleksi (berubah tiap rentang berubah) + urutan blok [key] di dalam seleksi (indeks, jumlah blok): dipakai efek visual seleksi. */
     fun selSig(): String? {
@@ -2755,7 +2773,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
     /** Tekan-tahan di atas seleksi: angkat. False bila bukan di atas seleksi (biarkan seleksi biasa yang bereaksi). */
     fun tlBegin(p: Offset, fingerY: Float): Boolean {
         if (tl != null || !tlHit(p)) return false
-        val txt = selText()
+        val txt = selText(false)
         if (txt.isEmpty()) return false
         val flat = txt.replace(Regex("\\s*\n+\\s*"), " · ").trim()
         tl = TLift(if (flat.length > 120) flat.substring(0, 120).trimEnd() + "…" else flat, txt.count { it == '\n' } + 1, txt.length)
@@ -2830,9 +2848,9 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         val keepBlocky = lastMdBlocky
         val structural = !single && !isCellKey(lo.key) && !isCellKey(hi.key)
         val moved: List<Blk> = if (structural) tlBlocks(selSegs()) else emptyList()
-        val md = if (single || structural) "" else selMd()
+        val md = if (single || structural) "" else selMd(false)
         val blocky = !single && !structural && lastMdBlocky
-        val plain = selText()
+        val plain = selText(false)
         lastMd = keepMd; lastMdBlocky = keepBlocky
         val segs = selSegs()
         val whole = single && lo.off <= 0 && hi.off >= rtOf(lo.key).t.length
@@ -2852,7 +2870,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         val base = hist[this.hi]
         val ids0 = blocks.mapTo(HashSet()) { it.id }
         val insLen = rt?.t?.length ?: plain.length
-        selDelete()
+        selDelete(false)
         if (selOn) return   // penghapusan gagal: jangan menyisipkan lagi (mencegah teks dobel)
         val tb = blockOfKey(key) ?: blockOfKey(lo.key)?.also { key = lo.key; off = lo.off } ?: return
         val cell = isCellKey(key)
@@ -3338,8 +3356,9 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         return out
     }
 
-    fun selText(): String {
+    fun selText(withTitle: Boolean = true): String {
         val sb = StringBuilder()
+        if (withTitle && titleSel) sb.append(title).append('\n')
         var prev: String? = null
         for ((k, s, e) in selSegs()) {
             if (prev != null) {
@@ -3415,7 +3434,7 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
     private var lastMdBlocky = false
 
     /** Isi seleksi sebagai Markdown (tebal, miring, judul, butir, kutipan, kode, tabel ikut terbawa). */
-    fun selMd(): String {
+    fun selMd(withTitle: Boolean = true): String {
         val segs = selSegs()
         if (segs.isEmpty()) return ""
         val od = ords(blocks)
@@ -3462,10 +3481,12 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
             }
             i++
         }
-        val md = toMd(out).trimEnd('\n')
-        if (md.isBlank()) return selText()
+        val body = toMd(out).trimEnd('\n')
+        if (body.isBlank()) return selText(withTitle)
+        val withT = withTitle && titleSel
+        val md = if (withT) title + "\n\n" + body else body
         lastMd = md
-        lastMdBlocky = out.size > 1 || out.firstOrNull()?.ty != "p"
+        lastMdBlocky = withT || out.size > 1 || out.firstOrNull()?.ty != "p"
         return md
     }
 
@@ -3488,9 +3509,12 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
     }
 
     /** Hapus isi seleksi (lintas blok digabung seperti editor biasa), lalu kembali mengetik di titik awalnya. */
-    fun selDelete() {
+    fun selDelete(withTitle: Boolean = true) {
         val (lo, hi) = selSpan() ?: return
+        val clearT = withTitle && titleSel
+        val oldT = title
         commit()
+        val before = hist[this.hi].bl
         if (lo.key == hi.key) {
             val rt = rtOf(lo.key)
             putRt(lo.key, rt.slice(0, lo.off) + rt.slice(hi.off, rt.t.length))
@@ -3513,6 +3537,13 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         }
         reseedAll()
         afterStructural()
+        if (clearT) {
+            // judul ikut terhapus (ia ikut terseleksi): undo isi mengembalikannya, dan ada tombol Undo di snackbar sebagai jaring pengaman
+            tClr = TClr(before, hist[this.hi].bl, oldT)
+            title = ""
+            dirty()
+            vm.show("Title cleared") { if (title.isEmpty()) { title = oldT; dirty() } }
+        }
         selOn = false; pa = null; pf = null; selBack = null; selDrag = false
         exitReading(lo.key, lo.off)
     }
@@ -3706,6 +3737,11 @@ class Ed(private val vm: AppVM, val noteId: String, private val scope: Coroutine
         // ukuran huruf adalah bagian dari langkah riwayat: undo / redo mengembalikannya bersama isi catatan
         if (s.fs >= 0 && s.fs != rawFs()) vm.upd(noteId) { it.copy(fs = s.fs) }
         gap = null
+        val tc = tClr
+        if (tc != null) {
+            if (s.bl === tc.before) { if (title.isEmpty()) title = tc.text }
+            else if (s.bl === tc.after && title == tc.text) title = ""
+        }
         blocks = s.bl
         reseedAll()
         selImg = null; selObj = null
